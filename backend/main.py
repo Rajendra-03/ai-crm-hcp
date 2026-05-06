@@ -1,8 +1,8 @@
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from typing import Optional, List
-import sqlite3
+from typing import Optional
+import mysql.connector
 import json
 import os
 from datetime import datetime
@@ -20,32 +20,47 @@ app.add_middleware(
 
 # ── DB setup ──────────────────────────────────────────────────────────────────
 def get_db():
-    conn = sqlite3.connect("hcp_crm.db")
-    conn.row_factory = sqlite3.Row
+    conn = mysql.connector.connect(
+        host="localhost",
+        user="root",
+        password="root2003",
+        database="hcp_crm",
+        port=3306
+    )
     return conn
 
 def init_db():
-    conn = get_db()
-    conn.execute("""
+    # First create database if not exists
+    conn = mysql.connector.connect(
+        host="localhost",
+        user="root",
+        password="root2003",
+        port=3306
+    )
+    cursor = conn.cursor()
+    cursor.execute("CREATE DATABASE IF NOT EXISTS hcp_crm")
+    cursor.execute("USE hcp_crm")
+    cursor.execute("""
         CREATE TABLE IF NOT EXISTS interactions (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            hcp_name TEXT NOT NULL,
-            interaction_type TEXT,
-            date TEXT,
-            time TEXT,
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            hcp_name VARCHAR(255) NOT NULL,
+            interaction_type VARCHAR(100),
+            date VARCHAR(20),
+            time VARCHAR(10),
             attendees TEXT,
             topics_discussed TEXT,
             materials_shared TEXT,
             samples_distributed TEXT,
-            sentiment TEXT,
+            sentiment VARCHAR(20),
             outcomes TEXT,
             follow_up_actions TEXT,
             ai_suggested_followups TEXT,
             summary TEXT,
-            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """)
     conn.commit()
+    cursor.close()
     conn.close()
 
 init_db()
@@ -85,11 +100,12 @@ class ChatMessage(BaseModel):
 @app.post("/interactions/")
 def create_interaction(data: InteractionCreate):
     conn = get_db()
-    cursor = conn.execute("""
+    cursor = conn.cursor()
+    cursor.execute("""
         INSERT INTO interactions
         (hcp_name, interaction_type, date, time, attendees, topics_discussed,
          materials_shared, samples_distributed, sentiment, outcomes, follow_up_actions)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
     """, (
         data.hcp_name, data.interaction_type, data.date, data.time,
         data.attendees, data.topics_discussed, data.materials_shared,
@@ -97,50 +113,64 @@ def create_interaction(data: InteractionCreate):
     ))
     conn.commit()
     interaction_id = cursor.lastrowid
+    cursor.close()
     conn.close()
     return {"id": interaction_id, "message": "Interaction logged successfully"}
 
 @app.get("/interactions/")
 def list_interactions():
     conn = get_db()
-    rows = conn.execute("SELECT * FROM interactions ORDER BY created_at DESC").fetchall()
+    cursor = conn.cursor(dictionary=True)
+    cursor.execute("SELECT * FROM interactions ORDER BY created_at DESC")
+    rows = cursor.fetchall()
+    cursor.close()
     conn.close()
-    return [dict(r) for r in rows]
+    return rows
 
 @app.get("/interactions/{interaction_id}")
 def get_interaction(interaction_id: int):
     conn = get_db()
-    row = conn.execute("SELECT * FROM interactions WHERE id=?", (interaction_id,)).fetchone()
+    cursor = conn.cursor(dictionary=True)
+    cursor.execute("SELECT * FROM interactions WHERE id=%s", (interaction_id,))
+    row = cursor.fetchone()
+    cursor.close()
     conn.close()
     if not row:
         raise HTTPException(status_code=404, detail="Not found")
-    return dict(row)
+    return row
 
 @app.put("/interactions/{interaction_id}")
 def update_interaction(interaction_id: int, data: InteractionUpdate):
     conn = get_db()
-    existing = conn.execute("SELECT * FROM interactions WHERE id=?", (interaction_id,)).fetchone()
+    cursor = conn.cursor(dictionary=True)
+    cursor.execute("SELECT * FROM interactions WHERE id=%s", (interaction_id,))
+    existing = cursor.fetchone()
     if not existing:
+        cursor.close()
         conn.close()
         raise HTTPException(status_code=404, detail="Not found")
 
     updates = {k: v for k, v in data.dict().items() if v is not None}
     if not updates:
+        cursor.close()
         conn.close()
         return {"message": "Nothing to update"}
 
-    set_clause = ", ".join(f"{k}=?" for k in updates)
+    set_clause = ", ".join(f"{k}=%s" for k in updates)
     values = list(updates.values()) + [interaction_id]
-    conn.execute(f"UPDATE interactions SET {set_clause} WHERE id=?", values)
+    cursor.execute(f"UPDATE interactions SET {set_clause} WHERE id=%s", values)
     conn.commit()
+    cursor.close()
     conn.close()
     return {"message": "Interaction updated successfully"}
 
 @app.delete("/interactions/{interaction_id}")
 def delete_interaction(interaction_id: int):
     conn = get_db()
-    conn.execute("DELETE FROM interactions WHERE id=?", (interaction_id,))
+    cursor = conn.cursor()
+    cursor.execute("DELETE FROM interactions WHERE id=%s", (interaction_id,))
     conn.commit()
+    cursor.close()
     conn.close()
     return {"message": "Deleted"}
 
@@ -152,6 +182,9 @@ async def agent_chat(body: ChatMessage):
 @app.get("/hcps/")
 def list_hcps():
     conn = get_db()
-    rows = conn.execute("SELECT DISTINCT hcp_name FROM interactions").fetchall()
+    cursor = conn.cursor()
+    cursor.execute("SELECT DISTINCT hcp_name FROM interactions")
+    rows = cursor.fetchall()
+    cursor.close()
     conn.close()
-    return [r["hcp_name"] for r in rows]
+    return [r[0] for r in rows]

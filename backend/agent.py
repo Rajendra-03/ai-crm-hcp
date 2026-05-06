@@ -1,16 +1,16 @@
 """
 LangGraph AI Agent for HCP CRM
 Tools:
-  1. log_interaction      – capture & summarize interaction via LLM
-  2. edit_interaction     – modify existing logged data
-  3. analyze_sentiment    – infer HCP sentiment from notes
-  4. suggest_followups    – AI-generated next-step recommendations
-  5. search_hcp_history   – retrieve past interactions for an HCP
+  1. log_interaction      - capture & summarize interaction via LLM
+  2. edit_interaction     - modify existing logged data
+  3. analyze_sentiment    - infer HCP sentiment from notes
+  4. suggest_followups    - AI-generated next-step recommendations
+  5. search_hcp_history   - retrieve past interactions for an HCP
 """
 
 import os
 import json
-import sqlite3
+import mysql.connector
 from datetime import datetime
 from dotenv import load_dotenv
 from groq import Groq
@@ -28,13 +28,16 @@ MODEL = "llama-3.3-70b-versatile"
 
 llm = ChatGroq(model=MODEL, api_key=GROQ_API_KEY, temperature=0.3)
 
-
 # ── DB helper ──────────────────────────────────────────────────────────────────
 def db():
-    conn = sqlite3.connect("hcp_crm.db")
-    conn.row_factory = sqlite3.Row
+    conn = mysql.connector.connect(
+        host="localhost",
+        user="root",
+        password="root2003",
+        database="hcp_crm",
+        port=3306
+    )
     return conn
-
 
 # ══════════════════════════════════════════════════════════════════════════════
 # TOOL 1: Log Interaction
@@ -54,11 +57,10 @@ def log_interaction(
     attendees: str = "",
 ) -> str:
     """
-    Logs an HCP interaction into the database. Uses the LLM to generate
+    Logs an HCP interaction into the MySQL database. Uses the LLM to generate
     a concise summary and extract key entities before saving.
     date should be in YYYY-MM-DD format. time should be in HH:MM (24-hour) format.
     """
-    # Default date and time if not provided
     if not date:
         date = datetime.now().strftime("%Y-%m-%d")
     if not time:
@@ -80,18 +82,20 @@ Return ONLY the summary, nothing else."""
     summary = resp.choices[0].message.content.strip()
 
     conn = db()
-    cursor = conn.execute(
+    cursor = conn.cursor()
+    cursor.execute(
         """INSERT INTO interactions
            (hcp_name, interaction_type, date, time, attendees, topics_discussed,
             materials_shared, samples_distributed, sentiment, outcomes,
             follow_up_actions, summary)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
         (hcp_name, interaction_type, date, time, attendees, topics_discussed,
          materials_shared, samples_distributed, sentiment, outcomes,
          follow_up_actions, summary),
     )
     conn.commit()
     interaction_id = cursor.lastrowid
+    cursor.close()
     conn.close()
 
     return json.dumps({
@@ -107,7 +111,7 @@ Return ONLY the summary, nothing else."""
 @tool
 def edit_interaction(interaction_id: int, field: str, new_value: str) -> str:
     """
-    Modifies a specific field of an already-logged HCP interaction.
+    Modifies a specific field of an already-logged HCP interaction in MySQL.
     Allowed fields: hcp_name, interaction_type, topics_discussed, outcomes,
     sentiment, follow_up_actions, materials_shared, samples_distributed, date, time.
     """
@@ -120,13 +124,17 @@ def edit_interaction(interaction_id: int, field: str, new_value: str) -> str:
         return json.dumps({"status": "error", "message": f"Field '{field}' cannot be edited."})
 
     conn = db()
-    row = conn.execute("SELECT id FROM interactions WHERE id=?", (interaction_id,)).fetchone()
+    cursor = conn.cursor()
+    cursor.execute("SELECT id FROM interactions WHERE id=%s", (interaction_id,))
+    row = cursor.fetchone()
     if not row:
+        cursor.close()
         conn.close()
         return json.dumps({"status": "error", "message": "Interaction not found."})
 
-    conn.execute(f"UPDATE interactions SET {field}=? WHERE id=?", (new_value, interaction_id))
+    cursor.execute(f"UPDATE interactions SET {field}=%s WHERE id=%s", (new_value, interaction_id))
     conn.commit()
+    cursor.close()
     conn.close()
     return json.dumps({
         "status": "success",
@@ -201,18 +209,21 @@ Respond ONLY with a JSON array of 3 strings, e.g. ["action1","action2","action3"
 @tool
 def search_hcp_history(hcp_name: str, limit: int = 5) -> str:
     """
-    Retrieves past interaction records for a specific HCP from the database,
+    Retrieves past interaction records for a specific HCP from MySQL database,
     returning the most recent entries for context and reference.
     """
     conn = db()
-    rows = conn.execute(
+    cursor = conn.cursor(dictionary=True)
+    cursor.execute(
         """SELECT id, interaction_type, date, time, topics_discussed,
                   sentiment, outcomes, summary
            FROM interactions
-           WHERE hcp_name LIKE ?
-           ORDER BY created_at DESC LIMIT ?""",
+           WHERE hcp_name LIKE %s
+           ORDER BY created_at DESC LIMIT %s""",
         (f"%{hcp_name}%", limit),
-    ).fetchall()
+    )
+    rows = cursor.fetchall()
+    cursor.close()
     conn.close()
 
     if not rows:
@@ -221,8 +232,7 @@ def search_hcp_history(hcp_name: str, limit: int = 5) -> str:
             "message": f"No past interactions found for {hcp_name}."
         })
 
-    history = [dict(r) for r in rows]
-    return json.dumps({"status": "success", "hcp": hcp_name, "interactions": history})
+    return json.dumps({"status": "success", "hcp": hcp_name, "interactions": rows})
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -272,8 +282,7 @@ You have these tools:
 - suggest_followups: Get 3 recommended next steps after a meeting
 - search_hcp_history: Look up past interactions for an HCP
 
-Always be concise, professional, and helpful. When a user describes a meeting in natural language,
-extract the relevant fields and call log_interaction automatically."""
+Always be concise, professional, and helpful."""
 
 
 async def run_agent(user_message: str, interaction_id: int = None) -> dict:
